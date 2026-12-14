@@ -4,30 +4,48 @@ Recognition pipeline that takes a prompt and a set of images and uses a
 vision-language model (VLM) to report which materials are visible and what
 condition they are in.
 
-The model runs locally through Hugging Face `transformers`
+The model runs locally through Hugging Face `transformers` or a vLLM server
 (default: `Qwen/Qwen2.5-VL-7B-Instruct`), so it can run on an Euler GPU node
 without any external API. Per image it produces a JSON analysis, pixel masks
-for every material and defect (via SAM 2) and overlay images showing where
-everything was detected.
+for every material and defect (via SAM 2 / SAM 3) and overlay images showing
+where everything was detected; per run an HTML report. `material-vlm-eval`
+scores runs against labelled images.
+
+```
+video -> frames -> scene pass (VLM) -> material masks -> defect candidates -> verification
+      -> per-image result -> defects linked across frames -> JSON, overlays, report
+                                                 evaluation against labels: material-vlm-eval
+```
 
 ## Layout
 
 ```
-configs/default.yaml      model, prompt file and generation settings
-prompts/default.txt       default task prompt
+configs/default.yaml      model, prompt file and generation settings (baseline)
+configs/enhanced.yaml     quick wins: enhanced prompt, zoom pass, SAM 3 defects
+configs/verify.yaml       verification of defect candidates
+configs/full.yaml         every stage switched on (design A)
+configs/agent.yaml        design B: a tool-calling agent instead of verification
+configs/models/           one file per model
+prompts/                  task prompts
 src/material_vlm/
   cli.py                  command line entry point
-  pipeline.py             image loading, prompt + images -> analysis
+  pipeline.py             image loading, prompt + images -> analysis, all per-image stages
   frames.py               frame extraction from videos
+  agent.py                design B: tool-calling defect agent
+  tracking.py             linking the same defect across frames
+  report.py               HTML report of a run
+  evaluate.py             scoring runs against labelled images
   compare.py              side-by-side comparison of runs
-  model.py                Hugging Face VLM wrapper
-  schema.py               output schema, system prompt, JSON parsing
-  segmentation.py         SAM 2 masks from boxes, box coordinate conversion
+  model.py                VLM backends: Hugging Face in-process, vLLM server
+  schema.py               output schema, system prompts, JSON parsing
+  segmentation.py         SAM 2 masks from boxes, SAM 3 from text, box coordinates
   visualize.py            overlay images
 scripts/euler/
   env.sh                  modules, venv location, HF cache location
   setup_env.sh            one-time environment setup
+  setup_vllm.sh           optional: separate environment with vLLM
   analyze.sbatch          Slurm job
+  analyze_vllm.sbatch     Slurm job that serves the VLM with vLLM
   compare.sh              one job per model in configs/models/
   download.sbatch         fetch model weights on a CPU node
 tests/                    tests that run without a GPU or model download
@@ -199,6 +217,120 @@ rejections as `<original type>-><label>`. Verification adds one short VLM call
 per candidate (typically 5-30 per image with the enhanced settings), so raise
 time limits with `TIME_LIMIT=12:00:00 bash scripts/euler/compare.sh ...`.
 
+### The whole pipeline
+
+`configs/full.yaml` switches on every stage, including the enhanced settings and
+verification:
+
+```bash
+sbatch --gpus=1 --gres=gpumem:80g --time=12:00:00 scripts/euler/analyze.sbatch \
+    --config configs/models/qwen3-vl-32b.yaml --config configs/full.yaml \
+    --images data/frames/site --output outputs/site_full/qwen3-vl-32b.json
+# or one job per model
+TIME_LIMIT=12:00:00 bash scripts/euler/compare.sh data/frames/site site_full large --config configs/full.yaml
+```
+
+| Stage | What happens | Setting |
+| --- | --- | --- |
+| 0 Frames | sharpest frame per interval | `material-vlm-frames` |
+| 1 Scene pass | VLM: materials, boxes, condition, first defects | `prompt_file`, `max_image_side` |
+| 2 Material masks | SAM 2 from the VLM's boxes, or SAM 3 from the material name | `material_segmenter: sam2 \| sam3` |
+| 3 Defect candidates | VLM boxes, 2 x 2 zoom crops, SAM 3 text prompts | `zoom_tiles`, `defect_segmenter`, `sam3_discover` |
+| 4 Verification | every candidate checked on a crop, look-alikes dropped | `verify` |
+| 5 Per-image result | defects moved to the material their mask lies on; condition checked against the defects | `assign_by_mask`, `condition_policy` |
+| 6 Across frames | the same defect in consecutive frames linked, counted once | `track` |
+| 7 Output | JSON, masks, overlays, `report.html` | `report` |
+
+**Stage 5.** The box rules that assign defects while merging only see boxes.
+With `assign_by_mask`, a defect moves to another material if at least half of its
+mask lies on that material's mask (`moved_from` records the original). Every
+material also gets `condition_vlm` (the model's answer), `condition_from_defects`
+(none: good; only low/medium/unknown severity: fair; any high: poor, following
+the scale in `prompts/enhanced.txt`) and `condition_check`. `condition_policy`
+sets the final `condition`: `vlm` (default), `checked` ("poor" needs a defect of
+at least medium severity, and a defect worse than the model's answer raises it)
+or `defects`.
+
+**Stage 6.** Consecutive frames are registered with a homography (ORB features
+and RANSAC), which is exact for flat surfaces such as walls and approximate
+otherwise. A defect's boxes are warped into the next frames (up to
+`track_max_gap`) and linked to defects of the same type they overlap
+(`track_min_iou`). The output gets `tracks` (one entry per unique defect with
+its frames, material, worst severity and sources), every defect a `track_id`,
+and the overview `unique_defects` next to the per-frame `defects` sightings.
+Frames are taken in file-name order, which is time order for
+`material-vlm-frames`. Frames that cannot be registered, e.g. after a cut,
+start new tracks.
+
+**Stage 7.** `report.html` next to the overlays lists the materials with their
+worst condition and defect counts, the tracked defects, and every image with its
+overlays and findings. `material-vlm-report outputs/run.json` rebuilds it.
+
+### Design B: defect agent
+
+`configs/agent.yaml` replaces the fixed verification (design A) with an agent:
+per image, the VLM sees the photo with the first pass's candidates numbered on it
+(C1, C2, ...) and calls one tool per step, like Meta's SAM 3 Agent:
+
+| Tool | What it does |
+| --- | --- |
+| `segment {"phrase"}` | SAM 3 finds all instances of a phrase ("crack", "rust", "moss"); they come back numbered S1, S2, ... on the image |
+| `zoom {"box"}` | full-resolution close-up of a region |
+| `examine {"ids"}` | up to two candidates or instances as close-ups, plain and outlined |
+| `keep {"id", "type", "severity", "material"}` | record a candidate or instance as a defect, with the corrected type |
+| `add {"box", "type", "severity", "material"}` | record a defect nothing else covers |
+| `drop {"id", "label", "reason"}` | reject a candidate as `joint_or_edge`, `surface_mark` or `nothing` |
+| `finish {}` | done; undecided candidates stay with `verified: null` |
+
+Everything else is identical to `configs/full.yaml`, so the two designs compare
+directly. Layer it last:
+
+```bash
+# design A and design B on the same frames, then score both
+BACKEND=vllm TIME_LIMIT=12:00:00 bash scripts/euler/compare.sh data/frames/site site_A "qwen3-vl-32b" \
+    --config configs/full.yaml
+BACKEND=vllm TIME_LIMIT=12:00:00 bash scripts/euler/compare.sh data/frames/site site_B "qwen3-vl-32b" \
+    --config configs/full.yaml --config configs/agent.yaml
+material-vlm-eval --gt data/labels/site.json outputs/site_A/qwen3-vl-32b.json \
+    outputs/site_B/qwen3-vl-32b.json --out outputs/eval_A_vs_B
+```
+
+- Boxes in the conversation are normalized to 0-1000, the format of Qwen3-VL and
+  Qwen3.5; tool use needs a large model (Qwen3-VL-32B or Qwen3.5-27B).
+- The `segment` tool needs SAM 3; without it the agent works with zoom and examine.
+- Each image takes up to `agent_max_steps` (20) calls that cannot be batched, since
+  each depends on the previous one, so expect it to be slower than design A.
+- Dropped candidates appear in `rejected_defects` and the `rejected` overlay as in
+  design A, so `material-vlm-eval` scores both the same way. Defects found by the
+  agent have `source: agent_sam3` (with their SAM 3 mask) or `agent`.
+- Each result has `agent_trace` (every tool call and its result), `agent_steps`
+  and `agent_seconds`, for checking what the agent did.
+
+### Serving with vLLM
+
+The zoom pass and verification make many short, independent VLM calls. Served
+by vLLM, they are sent together and batched on the GPU, which is several times
+faster than one `generate` call after another. Set up a separate environment
+once (vLLM pins its own torch version), then use `analyze_vllm.sbatch` like
+`analyze.sbatch`, or `BACKEND=vllm` for `compare.sh`:
+
+```bash
+bash scripts/euler/setup_vllm.sh
+sbatch --gpus=1 --gres=gpumem:80g --time=08:00:00 scripts/euler/analyze_vllm.sbatch \
+    --config configs/models/qwen3-vl-32b.yaml --config configs/full.yaml \
+    --images data/frames/site --output outputs/site_full/qwen3-vl-32b.json
+BACKEND=vllm TIME_LIMIT=08:00:00 bash scripts/euler/compare.sh data/frames/site site_full large \
+    --config configs/full.yaml
+```
+
+The job starts `vllm serve` on its GPUs (tensor parallel across all of them),
+waits until the model is loaded and runs the pipeline against it; SAM 2/3 run in
+the pipeline process on the same GPUs. The server log goes to
+`logs/vllm-<job id>.log`. If the server runs out of memory, lower
+`VLLM_MAX_MODEL_LEN` (default 32768) or `VLLM_GPU_UTIL` (default 0.80), or
+request a second GPU. Any OpenAI-compatible server works with
+`--backend vllm --vllm-url http://host:port/v1`.
+
 ### Options
 
 | Option | Meaning |
@@ -219,6 +351,61 @@ time limits with `TIME_LIMIT=12:00:00 bash scripts/euler/compare.sh ...`.
 | `--defect-segmenter sam3` | text-prompted SAM 3 defect masks |
 | `--sam3-discover` | add SAM 3 detections the VLM missed |
 | `--verify` | check every defect candidate on a close-up crop and drop look-alikes |
+| `--material-segmenter sam3` | material masks from the material name with SAM 3 |
+| `--assign-by-mask` | move defects to the material their mask lies on |
+| `--condition-policy` | `vlm`, `checked` or `defects` (see stage 5) |
+| `--track` | link the same defect across frames |
+| `--defect-agent` | design B: a tool-calling agent decides the defects (with `--no-verify`) |
+| `--report` / `--no-report` | HTML report next to the overlays (default on) |
+| `--backend vllm`, `--vllm-url` | call a vLLM server instead of loading the model |
+
+## Evaluation
+
+`material-vlm-eval` scores one or more runs against labelled images, so runs of
+different models or settings can be compared on the same numbers:
+
+```bash
+material-vlm-eval --gt data/labels/masonry.json \
+    outputs/site/qwen3-vl-32b.json outputs/site_full/qwen3-vl-32b.json --out outputs/eval
+```
+
+**Label format.** COCO instance annotations, as exported by CVAT ("COCO 1.0"),
+Label Studio or Roboflow. Polygons, masks (RLE) and plain boxes all work.
+
+- One label per defect type: `crack`, `corrosion`, `biological_decay`, `other`
+  (or with supercategory `defect`; aliases such as `rust`, `moss` or `spalling`
+  are understood). Optional attribute `severity` (low, medium, high).
+- One label per material class, e.g. `brick`, `mortar`, `concrete`, `steel`,
+  `wood`. Optional attribute `condition` (good, fair, poor).
+- Images are matched to results by file name, so label the extracted frames
+  themselves. Labelled images missing from a run count as missed.
+
+In CVAT, attributes are defined per label and exported in each annotation's
+`attributes`, which is where they are read from.
+
+**Metrics.** Printed as a table with one column per run; `--out` writes the full
+scores per run.
+
+| Group | Metric |
+| --- | --- |
+| Defects, instance | predicted boxes matched one-to-one to labelled boxes of the same type at IoU >= `--iou` (default 0.3): precision, recall, F1 per type and overall; the same ignoring the type; precision per source (vlm, zoom, sam3) |
+| Defects, pixel | mask IoU per type, and precision/recall within `--tolerance` pixels (default 5), the usual measure for thin cracks |
+| Defects, presence | per image: does it contain the type at all |
+| Verification | rejected candidates that were real defects vs. false positives |
+| Materials | per class: found in the image (precision/recall), mask IoU |
+| Condition | per image and material class, worst labelled vs. worst predicted condition: accuracy of the final condition, the model's own and the one from defects; confusion matrix |
+
+Predicted materials have free-form names, so a labelled class matches every
+predicted material whose name or category contains the class name ("brick"
+matches "clay brick masonry"). Names that match no class are listed after the
+table; map them with `--material-map`:
+
+```yaml
+# material_map.yaml: labelled class -> keywords
+brick: [brick, masonry]
+steel: [steel, metal, iron]
+wood: [wood, timber]
+```
 
 ## Output
 
@@ -290,6 +477,13 @@ looks like this (one entry in `results` per image):
   checked) and `verification` (`label`, `severity`, `reason`, `original_type`).
   Each result then also has `rejected_defects`, `verify_seconds`,
   `verification_raw_outputs` and a `rejected` overlay.
+- Every material has `condition_vlm`, `condition_from_defects` and
+  `condition_check` (stage 5); defects moved by `assign_by_mask` have `moved_from`.
+- With tracking, the output has `tracks`, each defect a `track_id`, and the
+  overview `unique_defects`.
+- With the defect agent, each result has `agent_trace`, `agent_steps`,
+  `agent_seconds` and `rejected_defects`.
+- `outputs/run/report.html` is the HTML report (unless `--no-report`).
 
 If the model output cannot be parsed, `analysis` is `null`, `parse_error`
 explains why and `raw_output` still holds the model's text.

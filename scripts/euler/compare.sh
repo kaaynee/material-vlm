@@ -6,6 +6,7 @@
 #   bash scripts/euler/compare.sh data/frames/site site large      # largest models per family
 #   bash scripts/euler/compare.sh data/frames/site site "qwen3-vl-32b qwen3.5-27b"
 #   TIME_LIMIT=12:00:00 bash scripts/euler/compare.sh ...       # override time limits
+#   BACKEND=vllm bash scripts/euler/compare.sh ...              # serve with vLLM
 #
 # Results land in outputs/<name>/<model>.json; afterwards compare them with
 #   material-vlm-compare outputs/<name>/*.json --out outputs/<name>/comparison
@@ -14,7 +15,7 @@
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
-    sed -n '2,13p' "$0" >&2
+    sed -n '2,14p' "$0" >&2
     exit 1
 fi
 images=$1
@@ -54,6 +55,12 @@ resources() {
     esac
 }
 
+case ${BACKEND:-hf} in
+    hf)   job_script=scripts/euler/analyze.sbatch ;;
+    vllm) job_script=scripts/euler/analyze_vllm.sbatch ;;
+    *)    echo "BACKEND must be hf or vllm" >&2; exit 1 ;;
+esac
+
 for model in $models; do
     if [ ! -f "configs/models/$model.yaml" ]; then
         echo "missing configs/models/$model.yaml" >&2
@@ -64,7 +71,7 @@ for model in $models; do
     echo "Submitting $model ($gpus GPU x $gpumem, $time_limit)"
     sbatch --job-name="mvlm-$model" --gpus="$gpus" --gres="gpumem:$gpumem" \
         --time="$time_limit" --mem-per-cpu=16G \
-        scripts/euler/analyze.sbatch \
+        "$job_script" \
         --config "configs/models/$model.yaml" \
         --images "$images" \
         --output "outputs/$name/$model.json" \

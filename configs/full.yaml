@@ -1,0 +1,42 @@
+# The whole pipeline. Layer it after a model config:
+#   --config configs/models/<model>.yaml --config configs/full.yaml
+# Includes the settings of enhanced.yaml and verify.yaml, so those are not needed
+# as well. Each image takes 1 + zoom_tiles^2 VLM calls plus one per defect
+# candidate; serve with vLLM (scripts/euler/analyze_vllm.sbatch) to batch them.
+
+# Stage 1: scene pass with definitions for the condition scale and defect types.
+prompt_file: prompts/enhanced.txt
+max_image_side: 1792
+
+# Stage 3: defect candidates from the VLM, 2 x 2 full-resolution crops and
+# text-prompted SAM 3 (facebook/sam3 is gated: request access, hf auth login).
+zoom_tiles: 2
+zoom_overlap: 0.15
+defect_segmenter: sam3
+sam3_discover: true
+sam3_threshold: 0.4
+
+# Stage 2: material masks from the VLM's boxes (sam2) or from the material
+# name with SAM 3 (sam3; untested on real data, compare both).
+material_segmenter: sam2
+
+# Stage 4: verification of every candidate on a close-up crop (design A).
+verify: true
+verify_padding: 0.5
+verify_max_side: 1024
+verify_max_per_image: 40
+
+# Stage 5: defects belong to the material their mask lies on; the condition
+# is the model's, checked against the verified defects ("poor" needs a defect
+# of at least medium severity, and a defect worse than the condition raises it).
+assign_by_mask: true
+condition_policy: checked
+
+# Stage 6: link the same defect across consecutive frames (frames sorted by
+# file name, as written by material-vlm-frames) so it counts once.
+track: true
+track_max_gap: 2
+track_min_iou: 0.2
+
+# Stage 7: HTML report next to the overlays.
+report: true

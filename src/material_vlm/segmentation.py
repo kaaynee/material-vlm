@@ -1,4 +1,4 @@
-"""Box-prompted segmentation with SAM 2, plus box coordinate conversion."""
+"""Box-prompted segmentation with SAM 2, text-prompted SAM 3, and box coordinate conversion."""
 
 from __future__ import annotations
 
@@ -72,7 +72,8 @@ DEFECT_CONCEPTS = {
 
 
 class DefectSegmenter:
-    """Text-prompted instance segmentation of defects with SAM 3."""
+    """Text-prompted instance segmentation with SAM 3: defects by type, and any
+    other concept (e.g. a material name) with ``detect_concept``."""
 
     def __init__(self, model_id: str = "facebook/sam3", threshold: float = 0.4):
         import torch
@@ -84,28 +85,32 @@ class DefectSegmenter:
         self.processor = Sam3Processor.from_pretrained(model_id)
         self.model = Sam3Model.from_pretrained(model_id).to(self.device).eval()
 
-    def detect(self, image: Image.Image, defect_type: str) -> list[dict]:
-        """Return all instances of a defect type as dicts with ``mask`` (bool
+    def detect_concept(self, image: Image.Image, concept: str) -> list[dict]:
+        """Return all instances of a text concept as dicts with ``mask`` (bool
         array at image resolution), ``box`` (pixels), ``score`` and ``concept``."""
-        detections = []
-        for concept in DEFECT_CONCEPTS.get(defect_type, []):
-            inputs = self.processor(images=image, text=concept, return_tensors="pt")
-            inputs = inputs.to(self.device)
-            with self._torch.inference_mode():
-                outputs = self.model(**inputs)
-            result = self.processor.post_process_instance_segmentation(
-                outputs,
-                threshold=self.threshold,
-                mask_threshold=0.5,
-                target_sizes=inputs["original_sizes"].tolist(),
-            )[0]
-            for mask, box, score in zip(result["masks"], result["boxes"], result["scores"]):
-                detections.append(
-                    {
-                        "mask": mask.cpu().numpy().astype(bool),
-                        "box": [round(float(v), 1) for v in box],
-                        "score": float(score),
-                        "concept": concept,
-                    }
-                )
-        return detections
+        inputs = self.processor(images=image, text=concept, return_tensors="pt")
+        inputs = inputs.to(self.device)
+        with self._torch.inference_mode():
+            outputs = self.model(**inputs)
+        result = self.processor.post_process_instance_segmentation(
+            outputs,
+            threshold=self.threshold,
+            mask_threshold=0.5,
+            target_sizes=inputs["original_sizes"].tolist(),
+        )[0]
+        return [
+            {
+                "mask": mask.cpu().numpy().astype(bool),
+                "box": [round(float(v), 1) for v in box],
+                "score": float(score),
+                "concept": concept,
+            }
+            for mask, box, score in zip(result["masks"], result["boxes"], result["scores"])
+        ]
+
+    def detect(self, image: Image.Image, defect_type: str) -> list[dict]:
+        """Return all instances of a defect type, from all its concepts."""
+        return [
+            det for concept in DEFECT_CONCEPTS.get(defect_type, [])
+            for det in self.detect_concept(image, concept)
+        ]

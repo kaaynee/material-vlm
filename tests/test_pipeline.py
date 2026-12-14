@@ -451,3 +451,27 @@ def test_compare_shows_rejections(tmp_path):
     # rows: materials and defects (200x100 overlays scaled to 640 wide, plus a
     # 36 px header), then rejected, as tall as the 640x480 "not verified" tile
     assert Image.open(out / "0000_wall.jpg").height == 2 * (320 + 36) + (480 + 36)
+
+
+def test_parse_verification_recovers_cut_off_answer():
+    answer = parse_verification('{"label": "crack", "severity": "high", "reason": "The crack is not a reflection, as')
+    assert (answer.label, answer.severity) == ("crack", "high")
+    with pytest.raises(ValueError):
+        parse_verification('{"reason": "rambling without a label')
+
+
+def test_verification_drops_relabelled_duplicates():
+    from material_vlm.pipeline import apply_verification
+
+    def verdict(label, original):
+        return {"label": label, "severity": "high", "reason": "", "original_type": original}
+
+    materials = [{"name": "brick", "defects": [
+        {"type": "crack", "severity": "low", "boxes": [[0, 0, 100, 400]], "verification": verdict("crack", "crack")},
+        # a zoom finding reported as "other" inside the crack, relabelled crack: duplicate
+        {"type": "other", "severity": "low", "boxes": [[40, 100, 70, 160]], "verification": verdict("crack", "other")},
+        # relabelled crack elsewhere: kept
+        {"type": "other", "severity": "low", "boxes": [[300, 0, 320, 50]], "verification": verdict("crack", "other")},
+    ]}]
+    apply_verification(materials, {})
+    assert [d["boxes"][0][0] for d in materials[0]["defects"]] == [0, 300]

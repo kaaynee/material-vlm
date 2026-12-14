@@ -20,6 +20,7 @@ from .schema import (
     parse_verification,
     parse_zoom,
 )
+from .model import generate_many
 from .segmentation import scale_boxes
 from .visualize import defect_items, draw_overlay, material_items, outline_region, rejected_items
 
@@ -183,12 +184,18 @@ def zoom_pass(vlm, image, analysis, prompt, tiles, overlap, max_side, box_coords
     """Look for defects in overlapping high-resolution crops and merge them in."""
     materials = analysis["materials"]
     system_prompt = build_zoom_prompt(box_coords, [m["name"] for m in materials])
+    grid = tile_grid(image.size, tiles, overlap)
+    requests = [
+        {
+            "images": [_downscale(image.crop(tile), max_side)],
+            "prompt": f"{prompt}\n\n{ZOOM_INSTRUCTION}",
+            "system_prompt": system_prompt,
+            **gen,
+        }
+        for tile in grid
+    ]
     raw_outputs = []
-    for x0, y0, x1, y1 in tile_grid(image.size, tiles, overlap):
-        crop = _downscale(image.crop((x0, y0, x1, y1)), max_side)
-        raw, input_sizes = vlm.generate(
-            [crop], f"{prompt}\n\n{ZOOM_INSTRUCTION}", system_prompt=system_prompt, **gen
-        )
+    for (x0, y0, x1, y1), (raw, input_sizes) in zip(grid, generate_many(vlm, requests)):
         raw_outputs.append(raw)
         try:
             defects = parse_zoom(raw).defects
@@ -243,23 +250,30 @@ def verify_defects(vlm, image, materials, masks, padding, max_side, limit, gen) 
     boxes, over the per-image limit or an unparseable answer). Returns the raw
     model outputs.
     """
-    raw_outputs = []
-    checked = 0
+    candidates, requests = [], []
     for i, m in enumerate(materials):
-        system_prompt = build_verify_prompt(m["name"])
         for j, d in enumerate(m["defects"]):
             d["verification"] = None
-            if not d["boxes"] or checked >= limit:
+            if not d["boxes"] or len(candidates) >= limit:
                 continue
-            checked += 1
             views = verification_views(image, masks.get(("defect", i, j)), d["boxes"], padding, max_side)
-            raw, _ = vlm.generate(list(views), VERIFY_INSTRUCTION, system_prompt=system_prompt, **gen)
-            raw_outputs.append(raw)
-            try:
-                answer = parse_verification(raw)
-            except ValueError:
-                continue
-            d["verification"] = {**answer.model_dump(), "original_type": d["type"]}
+            candidates.append(d)
+            requests.append(
+                {
+                    "images": list(views),
+                    "prompt": VERIFY_INSTRUCTION,
+                    "system_prompt": build_verify_prompt(m["name"]),
+                    **gen,
+                }
+            )
+    raw_outputs = []
+    for d, (raw, _) in zip(candidates, generate_many(vlm, requests)):
+        raw_outputs.append(raw)
+        try:
+            answer = parse_verification(raw)
+        except ValueError:
+            continue
+        d["verification"] = {**answer.model_dump(), "original_type": d["type"]}
     return raw_outputs
 
 
@@ -268,12 +282,15 @@ def apply_verification(materials: list[dict], masks: dict) -> tuple[dict, list[d
 
     A defect is accepted if the verifier named a defect type (which replaces the
     original type, along with its severity), rejected if it named a look-alike
-    and kept unverified otherwise. Returns the masks re-keyed to the remaining
-    defects, with rejected ones under ``("rejected", k)``, and the rejected
-    defects with their material name.
+    and kept unverified otherwise. A relabelled defect whose boxes all lie
+    within a kept defect of its new type is a duplicate (e.g. a zoom finding
+    first reported as another type) and is dropped. Returns the masks re-keyed
+    to the remaining defects, with rejected ones under ``("rejected", k)``, and
+    the rejected defects with their material name.
     """
     new_masks = {key: mask for key, mask in masks.items() if key[0] == "material"}
     rejected = []
+    kept_boxes: dict[str, list[list[float]]] = {}
     for i, m in enumerate(materials):
         kept = []
         for j, d in enumerate(m["defects"]):
@@ -293,11 +310,120 @@ def apply_verification(materials: list[dict], masks: dict) -> tuple[dict, list[d
                     new_masks[("rejected", len(rejected))] = mask
                 rejected.append({**d, "material": m["name"]})
                 continue
+            same_type = kept_boxes.setdefault(d["type"], [])
+            if (d["type"] != _original_type(d) and d["boxes"]
+                    and all(any(_box_overlap(b, k) >= 0.5 for k in same_type) for b in d["boxes"])):
+                continue
+            same_type.extend(d["boxes"])
             if mask is not None:
                 new_masks[("defect", i, len(kept))] = mask
             kept.append(d)
         m["defects"] = kept
     return new_masks, rejected
+
+
+def _original_type(defect: dict) -> str:
+    """The type a defect had before verification."""
+    v = defect.get("verification")
+    return v["original_type"] if v else defect["type"]
+
+
+# --- per-image result: defect -> material by mask, condition check --------------
+
+CONDITION_RANK = {"good": 0, "fair": 1, "poor": 2}
+
+
+def assign_defects_by_mask(
+    materials: list[dict], masks: dict, shape: tuple[int, int], min_inside: float = 0.5, margin: float = 0.1
+) -> dict:
+    """Move each defect to the material whose mask contains most of it.
+
+    The box rules used while merging only see boxes; once material masks exist,
+    a defect moves if at least ``min_inside`` of its mask (or boxes) lies on
+    another material's mask and that is ``margin`` more than on its current
+    one. Ties go to the smaller material (a door rather than the wall around
+    it). Moved defects get ``moved_from``. Returns the masks re-keyed.
+    """
+    material_masks = {i: masks[("material", i)] for i in range(len(materials)) if ("material", i) in masks}
+    if not material_masks:
+        return masks
+    target = {}
+    for i, m in enumerate(materials):
+        for j, d in enumerate(m["defects"]):
+            mask = masks.get(("defect", i, j))
+            if mask is None:
+                if not d["boxes"]:
+                    continue
+                mask = _box_mask(shape, d["boxes"])
+            total = mask.sum()
+            if not total:
+                continue
+            inside = {k: (mask & mm).sum() / total for k, mm in material_masks.items()}
+            best = max(inside, key=lambda k: (inside[k], -material_masks[k].sum()))
+            if best != i and inside[best] >= min_inside and inside[best] >= inside.get(i, 0.0) + margin:
+                target[(i, j)] = best
+    if not target:
+        return masks
+
+    new_masks = {key: mask for key, mask in masks.items() if key[0] != "defect"}
+    new_defects: list[list[dict]] = [[] for _ in materials]
+    for i, m in enumerate(materials):
+        for j, d in enumerate(m["defects"]):
+            k = target.get((i, j), i)
+            if k != i:
+                d["moved_from"] = m["name"]
+            if ("defect", i, j) in masks:
+                new_masks[("defect", k, len(new_defects[k]))] = masks[("defect", i, j)]
+            new_defects[k].append(d)
+    for m, defects in zip(materials, new_defects):
+        m["defects"] = defects
+    return new_masks
+
+
+def condition_from_defects(defects: list[dict]) -> str:
+    """Condition implied by the defects alone, following the condition scale of
+    prompts/enhanced.txt: none -> good, only low/medium/unknown severity ->
+    fair, any high severity -> poor."""
+    if not defects:
+        return "good"
+    return "poor" if any(d["severity"] == "high" for d in defects) else "fair"
+
+
+def check_conditions(materials: list[dict], policy: str = "vlm") -> None:
+    """Compare each material's condition with its defects, in place.
+
+    Adds ``condition_vlm`` (the model's answer), ``condition_from_defects`` and
+    ``condition_check`` (consistent, vlm_worse, vlm_better or unknown). The
+    policy sets the final ``condition``:
+
+    - ``vlm``: the model's answer (default).
+    - ``checked``: the model's answer, but "poor" needs a defect of at least
+      medium severity (else "fair"), and it is raised to what the defects imply
+      if it is better than that.
+    - ``defects``: what the defects imply ("unknown" stays if nothing was found).
+    """
+    if policy not in ("vlm", "checked", "defects"):
+        raise ValueError(f"unknown condition policy: {policy}")
+    for m in materials:
+        vlm = m.get("condition_vlm", m["condition"])
+        derived = condition_from_defects(m["defects"])
+        m["condition_vlm"] = vlm
+        m["condition_from_defects"] = derived
+        if vlm == "unknown":
+            m["condition_check"] = "unknown"
+        else:
+            diff = CONDITION_RANK[vlm] - CONDITION_RANK[derived]
+            m["condition_check"] = "consistent" if diff == 0 else "vlm_worse" if diff > 0 else "vlm_better"
+
+        condition = vlm
+        if policy == "defects" and not (vlm == "unknown" and not m["defects"]):
+            condition = derived
+        elif policy == "checked" and vlm != "unknown":
+            if vlm == "poor" and not any(d["severity"] in ("medium", "high") for d in m["defects"]):
+                condition = "fair"
+            elif CONDITION_RANK[derived] > CONDITION_RANK[vlm]:
+                condition = derived
+        m["condition"] = condition
 
 
 # --- masks and artifacts -----------------------------------------------------------
@@ -312,20 +438,63 @@ def _regions(materials: list[dict]) -> list[tuple[tuple, dict]]:
     return regions
 
 
+def _inside(detections: list[dict], area: np.ndarray, min_inside: float = 0.5) -> list[int]:
+    """Indices of SAM 3 detections whose mask lies mostly inside ``area``."""
+    return [
+        k for k, det in enumerate(detections)
+        if (det["mask"] & area).sum() >= min_inside * max(det["mask"].sum(), 1)
+    ]
+
+
+def _material_concepts(material: dict) -> list[str]:
+    """Text prompts for a material's SAM 3 mask: its name, then its category."""
+    concepts = [material["name"], material.get("category", "")]
+    concepts = [c.strip().lower() for c in concepts if c and c.strip().lower() not in ("", "unknown")]
+    return list(dict.fromkeys(concepts))
+
+
 def segment_regions(
-    materials: list[dict], image: Image.Image, segmenter=None, defect_segmenter=None, discover=False
+    materials: list[dict],
+    image: Image.Image,
+    segmenter=None,
+    defect_segmenter=None,
+    discover=False,
+    material_segmenter=None,
+    fixed_masks: dict | None = None,
 ) -> dict[tuple, np.ndarray]:
     """Compute a mask per material and defect, and annotate each with mask fields.
 
     Defects use SAM 3 instances of their type that lie mostly inside the VLM's
-    boxes; everything else gets box-prompted SAM 2 masks. With ``discover``,
-    SAM 3 instances that match no known defect are added as new defects of the
-    material they lie on.
+    boxes. With ``material_segmenter``, materials likewise use SAM 3 instances
+    of their name (or else their category). Everything else gets box-prompted
+    SAM 2 masks. With ``discover``, SAM 3 instances that match no known defect
+    are added as new defects of the material they lie on. ``fixed_masks``
+    (key -> (mask, score), from the defect agent's SAM 3 calls) are used as is.
     """
     shape = (image.height, image.width)
     masks: dict[tuple, np.ndarray] = {}
     scores: dict[tuple, float] = {}
     sources: dict[tuple, str] = {}
+    for key, (mask, score) in (fixed_masks or {}).items():
+        masks[key], scores[key], sources[key] = mask, float(score), "sam3"
+
+    if material_segmenter is not None:
+        cache: dict[str, list[dict]] = {}
+        for i, m in enumerate(materials):
+            if not m["boxes"]:
+                continue
+            area = _box_mask(shape, m["boxes"])
+            for concept in _material_concepts(m):
+                if concept not in cache:
+                    cache[concept] = material_segmenter.detect_concept(image, concept)
+                matched = _inside(cache[concept], area)
+                if matched:
+                    key = ("material", i)
+                    masks[key] = np.logical_or.reduce([cache[concept][k]["mask"] for k in matched])
+                    scores[key] = float(np.mean([cache[concept][k]["score"] for k in matched]))
+                    sources[key] = "sam3"
+                    m["mask_concept"] = concept
+                    break
 
     detections: dict[str, list[dict]] = {}
     used: set[tuple[str, int]] = set()
@@ -337,14 +506,10 @@ def segment_regions(
             types |= set(DEFECT_CONCEPTS)
         detections = {t: defect_segmenter.detect(image, t) for t in sorted(types)}
         for key, region in _regions(materials):
-            if key[0] != "defect" or not region["boxes"]:
+            if key[0] != "defect" or not region["boxes"] or key in masks:
                 continue
-            area = _box_mask(shape, region["boxes"])
             dets = detections.get(region["type"], [])
-            matched = [
-                k for k, det in enumerate(dets)
-                if (det["mask"] & area).sum() >= 0.5 * max(det["mask"].sum(), 1)
-            ]
+            matched = _inside(dets, _box_mask(shape, region["boxes"]))
             if matched:
                 masks[key] = np.logical_or.reduce([dets[k]["mask"] for k in matched])
                 scores[key] = float(np.mean([dets[k]["score"] for k in matched]))
@@ -440,13 +605,20 @@ def analyze(
     box_coords: str = "input_pixels",
     segmenter=None,
     defect_segmenter=None,
+    material_segmenter=None,
     discover: bool = False,
+    assign_by_mask: bool = False,
+    condition_policy: str = "vlm",
     zoom_tiles: int = 0,
     zoom_overlap: float = 0.15,
     verify: bool = False,
     verify_padding: float = 0.5,
     verify_max_side: int | None = 1024,
     verify_max_per_image: int = 40,
+    defect_agent: bool = False,
+    agent_max_steps: int = 20,
+    agent_max_images: int = 8,
+    agent_max_new_tokens: int = 1024,
     artifacts_dir: Path | None = None,
 ) -> list[dict]:
     """Run the VLM and return one result record per request.
@@ -456,8 +628,16 @@ def analyze(
     masks, the zoom pass, verification and overlays are only produced per
     image, since boxes in a joint request cannot be attributed to a specific
     image. Verification runs after segmentation, so it checks the candidates of
-    the VLM, the zoom pass and SAM 3 alike.
+    the VLM, the zoom pass and SAM 3 alike. Defects are moved to the material
+    their mask lies on before verification (``assign_by_mask``), and every
+    material's condition is checked against its final defects at the end.
+
+    With ``defect_agent`` (design B, instead of ``verify``), a tool-calling agent
+    decides the defects after the zoom pass, using ``defect_segmenter`` (SAM 3)
+    as its segment tool; SAM 3 discovery and matching are then left to it.
     """
+    if verify and defect_agent:
+        raise ValueError("verify (design A) and defect_agent (design B) are alternatives; enable one")
     gen = {"max_new_tokens": max_new_tokens, "temperature": temperature, "thinking": thinking}
     system_prompt = build_system_prompt(box_coords)
     groups = [image_paths] if joint else [[p] for p in image_paths]
@@ -487,6 +667,7 @@ def analyze(
                 m["boxes"] = []
                 for d in m["defects"]:
                     d["boxes"] = []
+            check_conditions(analysis["materials"], condition_policy)
         else:
             original = load_image(group[0])
             scale_analysis(analysis, box_coords, input_sizes[0], original.size)
@@ -497,10 +678,27 @@ def analyze(
                 )
         record["vlm_seconds"] = round(time.perf_counter() - start, 2)
         if not joint:
+            fixed, rejected = None, None
+            if defect_agent:
+                from .agent import run_defect_agent
+
+                start = time.perf_counter()
+                agent_gen = {**gen, "max_new_tokens": agent_max_new_tokens}
+                fixed, rejected, trace = run_defect_agent(
+                    vlm, original, analysis["materials"], defect_segmenter,
+                    agent_max_steps, agent_max_images, agent_gen,
+                )
+                record.update(agent_trace=trace, agent_steps=len(trace), rejected_defects=rejected,
+                              agent_seconds=round(time.perf_counter() - start, 2))
             masks = segment_regions(
-                analysis["materials"], original, segmenter, defect_segmenter, discover
+                analysis["materials"], original, segmenter,
+                None if defect_agent else defect_segmenter, discover and not defect_agent,
+                material_segmenter, fixed,
             )
-            rejected = None
+            if assign_by_mask:
+                masks = assign_defects_by_mask(
+                    analysis["materials"], masks, (original.height, original.width)
+                )
             if verify:
                 start = time.perf_counter()
                 verify_gen = gen if thinking else {**gen, "max_new_tokens": min(max_new_tokens, 512)}
@@ -511,6 +709,7 @@ def analyze(
                 masks, rejected = apply_verification(analysis["materials"], masks)
                 record["rejected_defects"] = rejected
                 record["verify_seconds"] = round(time.perf_counter() - start, 2)
+            check_conditions(analysis["materials"], condition_policy)
             if artifacts_dir is not None:
                 record["overlays"] = write_artifacts(
                     analysis["materials"], original, masks, artifacts_dir,
@@ -521,8 +720,12 @@ def analyze(
     return results
 
 
-def overview(results: list[dict]) -> list[dict]:
-    """Aggregate materials across images (e.g. frames of one video) by name."""
+def overview(results: list[dict], tracks: list[dict] | None = None) -> list[dict]:
+    """Aggregate materials across images (e.g. frames of one video) by name.
+
+    ``defects`` counts defect sightings per image; with ``tracks`` (from
+    tracking.link_defects), ``unique_defects`` counts each tracked defect once.
+    """
     rank = {"unknown": 0, "good": 1, "fair": 2, "poor": 3}
     by_name: dict[str, dict] = {}
     for record in results:
@@ -541,4 +744,10 @@ def overview(results: list[dict]) -> list[dict]:
     for entry in by_name.values():
         seen = [c for c, n in entry["conditions"].items() if n]
         entry["worst_condition"] = max(seen, key=rank.__getitem__)
+        if tracks is not None:
+            entry["unique_defects"] = {}
+    for track in tracks or []:
+        entry = by_name.get(track["material"])
+        if entry is not None:
+            entry["unique_defects"][track["type"]] = entry["unique_defects"].get(track["type"], 0) + 1
     return sorted(by_name.values(), key=lambda e: -e["images"])

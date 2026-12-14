@@ -34,12 +34,13 @@ def summarize(run: dict) -> dict:
     defects = [d for m in materials for d in m["defects"]]
     scores = [x["mask_score"] for x in materials + defects if x.get("mask_score") is not None]
     seconds = [
-        r["vlm_seconds"] + r.get("verify_seconds", 0) for r in results if r.get("vlm_seconds") is not None
+        r["vlm_seconds"] + r.get("verify_seconds", 0) + r.get("agent_seconds", 0)
+        for r in results if r.get("vlm_seconds") is not None
     ]
     defect_counts = {}
     for d in defects:
         defect_counts[d["type"]] = defect_counts.get(d["type"], 0) + 1
-    verified = "verify_seconds" in (parsed[0] if parsed else {})
+    verified = any("rejected_defects" in r for r in parsed)
     rejected = {}
     for r in parsed:
         for d in r.get("rejected_defects", []):
@@ -53,6 +54,7 @@ def summarize(run: dict) -> dict:
         "materials_per_image": round(len(materials) / max(len(parsed), 1), 2),
         "defects": defect_counts,
         "rejected": rejected if verified else None,
+        "unique_defects": len(run["tracks"]) if run.get("tracks") is not None else None,
         "mean_mask_score": round(sum(scores) / len(scores), 3) if scores else None,
         "seconds_per_image": round(sum(seconds) / len(seconds), 1) if seconds else None,
     }
@@ -130,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if s["rejected"] is not None:
             print(f"{'':<24} rejected by verification: {s['rejected']}")
+        if s["unique_defects"] is not None:
+            print(f"{'':<24} unique defects across frames: {s['unique_defects']}")
     print(f"Wrote {len(images)} comparison image(s) and summary.json to {out}", file=sys.stderr)
     return 0
 

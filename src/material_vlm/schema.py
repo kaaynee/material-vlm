@@ -115,7 +115,7 @@ Choose exactly one label:
 - "nothing": nothing out of the ordinary in the outlined region
 
 Answer with a single JSON object and nothing else:
-{{"label": "<one of the labels above>", "severity": "<low, medium or high; low if not a defect>", "reason": "<the visual cues you used>"}}"""
+{{"label": "<one of the labels above>", "severity": "<low, medium or high; low if not a defect>", "reason": "<one short sentence: the visual cues you used>"}}"""
 
 VERIFY_INSTRUCTION = "What does the outlined region show?"
 
@@ -297,4 +297,16 @@ def parse_zoom(text: str) -> ZoomAnalysis:
 
 
 def parse_verification(text: str) -> Verification:
-    return Verification.model_validate(extract_json(text))
+    """Parse a verification answer. If the JSON was cut off (e.g. a long reason
+    ran into the token limit), the label and severity are recovered from it."""
+    try:
+        return Verification.model_validate(extract_json(text))
+    except ValueError:
+        fields = {
+            key: match.group(1)
+            for key in ("label", "severity", "reason")
+            if (match := re.search(rf'"{key}"\s*:\s*"([^"]*)', text))
+        }
+        if "label" not in fields:
+            raise
+        return Verification.model_validate(fields)

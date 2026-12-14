@@ -30,6 +30,8 @@ qwen35 = ["flash-linear-attention"]
 material-vlm = "material_vlm.cli:main"
 material-vlm-frames = "material_vlm.frames:main"
 material-vlm-compare = "material_vlm.compare:main"
+material-vlm-eval = "material_vlm.evaluate:main"
+material-vlm-report = "material_vlm.report:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
