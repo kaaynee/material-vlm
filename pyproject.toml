@@ -25,6 +25,8 @@ dev = ["pytest"]
 # Fast kernels for Qwen3.5's linear-attention layers (CUDA only). Without them
 # transformers falls back to a much slower PyTorch implementation.
 qwen35 = ["flash-linear-attention"]
+# Benchmark datasets (material-vlm-bench fetch-cif).
+bench = ["pyarrow", "huggingface_hub"]
 
 [project.scripts]
 material-vlm = "material_vlm.cli:main"
@@ -32,6 +34,7 @@ material-vlm-frames = "material_vlm.frames:main"
 material-vlm-compare = "material_vlm.compare:main"
 material-vlm-eval = "material_vlm.evaluate:main"
 material-vlm-report = "material_vlm.report:main"
+material-vlm-bench = "material_vlm.benchmark:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -21,11 +21,6 @@ set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 source scripts/euler/env.sh
 source "$VENV_DIR/bin/activate"
-VLLM_VENV="${VLLM_VENV:-$PWD/.venv-vllm}"
-if [ ! -x "$VLLM_VENV/bin/vllm" ]; then
-    echo "vLLM not found in $VLLM_VENV: run scripts/euler/setup_vllm.sh first" >&2
-    exit 1
-fi
 
 # The model the pipeline will ask for: configs in order, --model-id wins.
 model_id=$(python - configs/default.yaml "$@" <<'PY'
@@ -41,35 +36,8 @@ for flag, value in zip(args[1:], args[2:]):
 print(override or model)
 PY
 )
-gpus=$(nvidia-smi -L | wc -l)
-port=$((20000 + SLURM_JOB_ID % 10000))
-log="logs/vllm-${SLURM_JOB_ID}.log"
-nvidia-smi --query-gpu=name,memory.total --format=csv
-echo "Serving $model_id on $gpus GPU(s), port $port (log: $log)"
-
-"$VLLM_VENV/bin/vllm" serve "$model_id" --host 127.0.0.1 --port "$port" \
-    --tensor-parallel-size "$gpus" \
-    --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" \
-    --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.80}" \
-    --limit-mm-per-prompt "{\"image\": ${VLLM_MAX_IMAGES:-8}}" \
-    ${VLLM_ARGS:-} > "$log" 2>&1 &
-server=$!
-trap 'kill "$server" 2>/dev/null || true' EXIT
-
-# Loading a large model can take a while; give up after 40 minutes.
-for _ in $(seq 240); do
-    if curl -sf --noproxy '*' "http://127.0.0.1:$port/health" > /dev/null; then
-        break
-    fi
-    if ! kill -0 "$server" 2>/dev/null; then
-        echo "vLLM exited during startup:" >&2
-        tail -n 40 "$log" >&2
-        exit 1
-    fi
-    sleep 10
-done
-curl -sf --noproxy '*' "http://127.0.0.1:$port/health" > /dev/null || { echo "vLLM did not start" >&2; exit 1; }
-echo "vLLM ready"
+source scripts/euler/vllm_server.sh
+start_vllm "$model_id"
 
 material-vlm --config configs/default.yaml "$@" \
-    --backend vllm --vllm-url "http://127.0.0.1:$port/v1"
+    --backend vllm --vllm-url "$VLLM_URL"

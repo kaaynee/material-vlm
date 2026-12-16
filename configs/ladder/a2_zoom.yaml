@@ -1,0 +1,12 @@
+# Step 2: + the zoom pass (2x2 tiles at full resolution).
+prompt_file: prompts/enhanced.txt
+max_image_side: 1792
+segment: true
+zoom_tiles: 2
+zoom_overlap: 0.15
+defect_segmenter: none
+sam3_discover: false
+verify: false
+defect_agent: false
+track: false
+report: false

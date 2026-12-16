@@ -1,0 +1,17 @@
+# Step 5: + verification of every candidate: design A in full (without
+# tracking, which needs consecutive frames).
+prompt_file: prompts/enhanced.txt
+max_image_side: 1792
+segment: true
+zoom_tiles: 2
+zoom_overlap: 0.15
+defect_segmenter: sam3
+sam3_threshold: 0.4
+sam3_discover: true
+verify: true
+verify_padding: 0.5
+verify_max_side: 1024
+verify_max_per_image: 40
+defect_agent: false
+track: false
+report: false

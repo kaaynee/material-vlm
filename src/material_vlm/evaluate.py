@@ -14,6 +14,13 @@ Roboflow (polygons, RLE masks or plain boxes):
 Attributes are read from the annotation's ``attributes`` dict (CVAT) or from
 top-level keys. Images are matched to results by file name.
 
+``--class-map`` (YAML) maps labelled class names to defect types, or to
+``ignore`` to drop them, e.g. ``Net-Crack: crack`` or ``graffiti: ignore``.
+Images that are not independent (views of one scene, tiles of one photo) share
+a group: the image's ``group`` field, else the first match of ``--group-regex``
+in the file name, else the image itself. Confidence intervals of the headline
+metrics come from a bootstrap over groups.
+
 Reported per run:
 
 - defects, per type and overall:
@@ -24,6 +31,10 @@ Reported per run:
   - pixel: predicted vs labelled masks, strict IoU and precision/recall with
     a tolerance of ``--tolerance`` pixels (usual for thin cracks).
   - presence: whether an image contains the type at all.
+- recall per labelled class (before mapping to defect types), e.g. how many
+  "Net-Crack" labels were found as cracks.
+- headline metrics with 95% bootstrap intervals, and per-image counts for the
+  paired comparisons of ``material-vlm-bench agreement``.
 - verification: rejected candidates that were real defects (overlap a label)
   vs. false positives.
 - materials: per class, whether it was found in an image and the mask IoU.
@@ -37,6 +48,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -132,16 +145,45 @@ def _key(file_name: str) -> str:
     return Path(file_name).name.lower()
 
 
-def load_labels(path: str | Path) -> dict[str, dict]:
-    """Labelled images by file name: ``width``, ``height``, ``defects`` (type,
-    severity, mask, box) and ``materials`` (class, condition, mask, box)."""
+def _group(image: dict, group_regex: str | None) -> str:
+    for field in ("group", "scene", "scene_id", "parent_image_id"):
+        if image.get(field) not in (None, ""):
+            return str(image[field])
+    if group_regex:
+        found = re.search(group_regex, Path(image["file_name"]).name)
+        if found:
+            return found.group(1) if found.groups() else found.group(0)
+    return _key(image["file_name"])
+
+
+def load_class_map(path: str | Path | None) -> dict[str, str]:
+    """Labelled class name (any case) -> defect type or "ignore"."""
+    if not path:
+        return {}
+    raw = yaml.safe_load(Path(path).read_text()) or {}
+    out = {}
+    for name, target in raw.items():
+        target = str(target).strip().lower()
+        if target != "ignore" and target not in DEFECT_TYPES:
+            raise ValueError(f"class map: {name} -> {target}: use one of {', '.join(DEFECT_TYPES)} or ignore")
+        out[str(name).strip().lower()] = target
+    return out
+
+
+def load_labels(path: str | Path, class_map: dict[str, str] | None = None,
+                group_regex: str | None = None) -> dict[str, dict]:
+    """Labelled images by file name: ``width``, ``height``, ``group``,
+    ``defects`` (type, label_class, severity, mask, box) and ``materials``
+    (class, condition, mask, box)."""
     coco = json.loads(Path(path).read_text())
     categories = {c["id"]: c for c in coco.get("categories", [])}
+    class_map = class_map or {}
     images = {}
     by_id = {}
     for image in coco["images"]:
         entry = {"file_name": image["file_name"], "width": int(image["width"]),
-                 "height": int(image["height"]), "defects": [], "materials": []}
+                 "height": int(image["height"]), "group": _group(image, group_regex),
+                 "defects": [], "materials": []}
         images[_key(image["file_name"])] = entry
         by_id[image["id"]] = entry
     for annotation in coco.get("annotations", []):
@@ -155,9 +197,12 @@ def load_labels(path: str | Path) -> dict[str, dict]:
         if box is None:
             continue
         name = str(category["name"]).strip().lower()
-        if _category_kind(category) == "defect":
-            image["defects"].append({"type": normalize_defect_type(name), "mask": mask, "box": box,
-                                     "severity": _attribute(annotation, "severity")})
+        mapped = class_map.get(name)
+        if mapped == "ignore":
+            continue
+        if mapped or _category_kind(category) == "defect":
+            image["defects"].append({"type": mapped or normalize_defect_type(name), "label_class": name,
+                                     "mask": mask, "box": box, "severity": _attribute(annotation, "severity")})
         else:
             condition = _attribute(annotation, "condition")
             image["materials"].append({"class": name, "mask": mask, "box": box,
@@ -306,6 +351,8 @@ def evaluate_run(
     unmatched_names = Counter()
     kernel = np.ones((2 * tolerance + 1, 2 * tolerance + 1), np.uint8) if tolerance > 0 else None
     missing, unparsed, seconds = 0, 0, []
+    per_image = []
+    by_label_class = {}
 
     for key, label in labels.items():
         record = records.get(key)
@@ -322,6 +369,7 @@ def evaluate_run(
 
         # Defects: instances, pixels, presence.
         all_pred, all_gt = [], []
+        row = {"image": key, "group": label["group"], "inst": {}, "presence": {}, "pixel": Counter()}
         for t in types:
             pred_boxes, pred_sources, pred_masks = [], [], []
             for m in materials:
@@ -337,6 +385,10 @@ def evaluate_run(
             matched = match(pred_boxes, gt_boxes, iou)
             hit = {i for i, _ in matched}
             inst[t].update(tp=len(matched), fp=len(pred_boxes) - len(matched), fn=len(gt_boxes) - len(matched))
+            row["inst"][t] = [len(matched), len(pred_boxes) - len(matched), len(gt_boxes) - len(matched)]
+            found_gt = {j for _, j in matched}
+            for j, d in enumerate(gt):
+                by_label_class.setdefault(d["label_class"], Counter())["found" if j in found_gt else "missed"] += 1
             for i, source in enumerate(pred_sources):
                 by_source.setdefault(source, Counter())["tp" if i in hit else "fp"] += 1
             all_pred += pred_boxes
@@ -347,15 +399,22 @@ def evaluate_run(
             pixel[t].update(inter=int((pm & gm).sum()), union=int((pm | gm).sum()),
                             pred=int(pm.sum()), gt=int(gm.sum()))
             if kernel is not None:
-                pixel[t].update(
+                near = dict(
                     pred_near_gt=int((pm & cv2.dilate(gm.astype(np.uint8), kernel).astype(bool)).sum()),
                     gt_near_pred=int((gm & cv2.dilate(pm.astype(np.uint8), kernel).astype(bool)).sum()),
                 )
+                pixel[t].update(near)
+                row["pixel"].update(near, pred=int(pm.sum()), gt=int(gm.sum()))
             has_pred, has_gt = bool(pred_boxes) or bool(pm.any()), bool(gt)
-            presence[t]["tp" if has_pred and has_gt else "fp" if has_pred else "fn" if has_gt else "tn"] += 1
+            outcome = "tp" if has_pred and has_gt else "fp" if has_pred else "fn" if has_gt else "tn"
+            presence[t][outcome] += 1
+            row["presence"][t] = outcome
 
         matched = match(all_pred, all_gt, iou)
         inst["any_type"].update(tp=len(matched), fp=len(all_pred) - len(matched), fn=len(all_gt) - len(matched))
+        row["inst"]["any_type"] = [len(matched), len(all_pred) - len(matched), len(all_gt) - len(matched)]
+        row["pixel"] = dict(row["pixel"])
+        per_image.append(row)
 
         for d in record.get("rejected_defects", []) if analysis else []:
             real = any(box_iou(b, g["box"]) >= iou for b in pred.boxes(d) for g in label["defects"])
@@ -404,10 +463,14 @@ def evaluate_run(
     total = Counter()
     for t in types:
         total.update(inst[t])
+    gt_types = [t for t in types if inst[t]["tp"] + inst[t]["fn"]]
     return {
         "run": run_path.stem,
         "model": run.get("model_id"),
         "labelled_images": len(labels),
+        "groups": len({r["group"] for r in per_image}),
+        "headline": headline(per_image, gt_types),
+        "headline_ci95": bootstrap(per_image, gt_types),
         "missing_images": missing,
         "unparsed_images": unparsed,
         "seconds_per_image": round(sum(seconds) / len(seconds), 1) if seconds else None,
@@ -418,6 +481,10 @@ def evaluate_run(
             "precision_by_source": {s: _round(c["tp"] / (c["tp"] + c["fp"])) for s, c in sorted(by_source.items())},
             "pixel": {t: pixel_scores(pixel[t]) for t in types},
             "presence": {t: _prf(presence[t]["tp"], presence[t]["fp"], presence[t]["fn"]) for t in types},
+            "recall_by_label_class": {
+                c: {"recall": _round(n["found"] / (n["found"] + n["missed"])), "labels": n["found"] + n["missed"]}
+                for c, n in sorted(by_label_class.items())
+            },
         },
         "verification": dict(rejected) if any(r.get("rejected_defects") is not None for r in records.values()) else None,
         "materials": {
@@ -434,7 +501,75 @@ def evaluate_run(
             for kind, c in conditions.items()
         },
         "condition_confusion": dict(sorted(confusion.items())),
+        "per_image": per_image,
     }
+
+
+# --- headline metrics and bootstrap -------------------------------------------------
+
+HEADLINE = ("f1", "precision", "recall", "f1_any_type", "macro_f1", "presence_macro_f1", "pixel_f1_tol")
+
+
+def _f1(tp, fp, fn):
+    return 2 * tp / (2 * tp + fp + fn) if tp + fp + fn else None
+
+
+def headline(rows: list[dict], gt_types: list[str]) -> dict:
+    """Headline defect metrics from per-image counts: typed instance F1,
+    precision and recall, F1 ignoring the type, F1 averaged over the defect
+    types that are labelled, the same for presence per image, F1 of pixels
+    within the tolerance, and recall per type."""
+    inst = {t: [0, 0, 0] for t in [*DEFECT_TYPES, "any_type"]}
+    pres = {t: Counter() for t in DEFECT_TYPES}
+    pix = Counter()
+    for r in rows:
+        for t, counts in r["inst"].items():
+            for k in range(3):
+                inst[t][k] += counts[k]
+        for t, outcome in r["presence"].items():
+            pres[t][outcome] += 1
+        pix.update(r.get("pixel", {}))
+    tp, fp, fn = (sum(inst[t][k] for t in DEFECT_TYPES) for k in range(3))
+    p_tol = pix["pred_near_gt"] / pix["pred"] if pix["pred"] else None
+    r_tol = pix["gt_near_pred"] / pix["gt"] if pix["gt"] else None
+    out = {
+        "f1": _f1(tp, fp, fn),
+        "precision": tp / (tp + fp) if tp + fp else None,
+        "recall": tp / (tp + fn) if tp + fn else None,
+        "f1_any_type": _f1(*inst["any_type"]),
+        "macro_f1": _mean([_f1(*inst[t]) for t in gt_types]),
+        "presence_macro_f1": _mean([_f1(pres[t]["tp"], pres[t]["fp"], pres[t]["fn"]) for t in gt_types]),
+        "pixel_f1_tol": 2 * p_tol * r_tol / (p_tol + r_tol) if p_tol and r_tol else (0.0 if p_tol is not None and r_tol is not None else None),
+    }
+    for t in gt_types:
+        out[f"recall_{t}"] = inst[t][0] / (inst[t][0] + inst[t][2]) if inst[t][0] + inst[t][2] else None
+    return {k: _round(v) for k, v in out.items()}
+
+
+def resample_groups(rows: list[dict], n: int = 1000, seed: int = 0):
+    """Yield ``n`` bootstrap samples of ``rows``, drawing whole groups."""
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        groups.setdefault(r["group"], []).append(r)
+    names = sorted(groups)
+    rng = random.Random(seed)
+    for _ in range(n):
+        yield [r for g in rng.choices(names, k=len(names)) for r in groups[g]]
+
+
+def percentile_interval(values: list[float]) -> list[float] | None:
+    values = sorted(v for v in values if v is not None)
+    if len(values) < 20:
+        return None
+    return [round(values[int(0.025 * (len(values) - 1))], 4), round(values[int(0.975 * (len(values) - 1))], 4)]
+
+
+def bootstrap(rows: list[dict], gt_types: list[str], n: int = 1000, seed: int = 0) -> dict:
+    """95% intervals of the headline metrics, resampling groups of images."""
+    if not rows:
+        return {}
+    samples = [headline(sample, gt_types) for sample in resample_groups(rows, n, seed)]
+    return {k: percentile_interval([s.get(k) for s in samples]) for k in headline(rows, gt_types)}
 
 
 def _fmt(value) -> str:
@@ -444,6 +579,8 @@ def _fmt(value) -> str:
 def print_table(scores: list[dict]) -> None:
     rows = [
         ("defect F1 (instance)", lambda s: s["defects"]["instance"]["all"]["f1"]),
+        ("  95% interval", lambda s: _interval(s.get("headline_ci95", {}).get("f1"))),
+        ("  macro F1 (labelled types)", lambda s: s.get("headline", {}).get("macro_f1")),
         ("  precision", lambda s: s["defects"]["instance"]["all"]["precision"]),
         ("  recall", lambda s: s["defects"]["instance"]["all"]["recall"]),
         ("  F1 ignoring type", lambda s: s["defects"]["instance"]["any_type"]["f1"]),
@@ -468,6 +605,10 @@ def print_table(scores: list[dict]) -> None:
         print(f"{name:<{label}}" + "".join(f"{_fmt(get(s)):>{width + 2}}" for s in scores))
 
 
+def _interval(ci):
+    return None if not ci else f"{ci[0]:.2f}-{ci[1]:.2f}"
+
+
 def _mean(values):
     values = [v for v in values if v is not None]
     return round(sum(values) / len(values), 4) if values else None
@@ -482,16 +623,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tolerance", type=int, default=5, help="pixel tolerance for mask precision/recall")
     parser.add_argument("--material-map", default=None,
                         help="YAML mapping labelled material classes to keywords, e.g. brick: [brick, masonry]")
+    parser.add_argument("--class-map", default=None,
+                        help="YAML mapping labelled class names to defect types or ignore, e.g. Net-Crack: crack")
+    parser.add_argument("--group-regex", default=None,
+                        help="regex on file names giving the group (scene) of an image, if labels have no group field")
     args = parser.parse_args(argv)
 
-    labels = load_labels(args.gt)
+    labels = load_labels(args.gt, load_class_map(args.class_map), args.group_regex)
     material_map = yaml.safe_load(Path(args.material_map).read_text()) if args.material_map else None
     scores = [evaluate_run(run, labels, args.iou, args.tolerance, material_map) for run in args.runs]
     print_table(scores)
     for s in scores:
         if s["missing_images"]:
             print(f"{s['run']}: {s['missing_images']} labelled image(s) not in the run (scored as missed)", file=sys.stderr)
-        if s["unmatched_material_names"]:
+        if s["unmatched_material_names"] and s["materials"]:  # only if materials are labelled
             names = ", ".join(list(s["unmatched_material_names"])[:8])
             print(f"{s['run']}: predicted materials matching no labelled class: {names} "
                   "(extend with --material-map)", file=sys.stderr)

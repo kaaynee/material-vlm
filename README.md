@@ -25,6 +25,7 @@ configs/enhanced.yaml     quick wins: enhanced prompt, zoom pass, SAM 3 defects
 configs/verify.yaml       verification of defect candidates
 configs/full.yaml         every stage switched on (design A)
 configs/agent.yaml        design B: a tool-calling agent instead of verification
+configs/ladder/           design A built up stage by stage, for the benchmark study
 configs/models/           one file per model
 prompts/                  task prompts
 src/material_vlm/
@@ -35,6 +36,7 @@ src/material_vlm/
   tracking.py             linking the same defect across frames
   report.py               HTML report of a run
   evaluate.py             scoring runs against labelled images
+  benchmark.py            benchmark datasets (CiF, synthetic renders), agreement study
   compare.py              side-by-side comparison of runs
   model.py                VLM backends: Hugging Face in-process, vLLM server
   schema.py               output schema, system prompts, JSON parsing
@@ -48,6 +50,11 @@ scripts/euler/
   analyze_vllm.sbatch     Slurm job that serves the VLM with vLLM
   compare.sh              one job per model in configs/models/
   download.sbatch         fetch model weights on a CPU node
+  fetch_cif.sbatch        sample the CiF benchmark set on a CPU node
+  ladder.sh               design-A ladder on benchmark datasets, one job per model
+  ladder.sbatch           the ladder job (vLLM served once for all runs)
+  vllm_server.sh          starting vLLM inside a job (used by the vLLM jobs)
+  resources.sh            GPUs and memory per model
 tests/                    tests that run without a GPU or model download
 ```
 
@@ -406,6 +413,101 @@ brick: [brick, masonry]
 steel: [steel, metal, iron]
 wood: [wood, timber]
 ```
+
+**Classes, groups and intervals.**
+
+- `--class-map classes.yaml` maps labelled class names to defect types, or to
+  `ignore`, e.g. `Net-Crack: crack`, `Spalling: other`.
+- Images that are not independent (views of one scene, tiles of one photo)
+  belong to one group: the image's `group` field in the labels, else
+  `--group-regex` on the file name.
+- The scores contain headline metrics with 95% bootstrap intervals over groups,
+  recall per labelled class (before mapping), and per-image counts for paired
+  comparisons.
+
+## Benchmark study: does the synthetic benchmark transfer?
+
+The question is whether results on the synthetic renders predict results on
+real images. Equal scores on both are not enough, and not necessary: a constant
+offset is fine if the benchmark still leads to the right decisions. So the test
+is whether **the same changes to the pipeline move the scores the same way on
+both datasets**. The changes are the design-A stages, added one at a time
+(`configs/ladder/`):
+
+| Step | Adds |
+| --- | --- |
+| `a0_base` | plain pipeline: default prompt, SAM 2 masks from the VLM's boxes |
+| `a1_prompt` | enhanced prompt |
+| `a2_zoom` | zoom pass |
+| `a3_sam3_masks` | SAM 3 defect masks |
+| `a4_sam3_discover` | SAM 3 discovery of missed defects |
+| `a5_verify` | verification of every candidate (design A) |
+
+The real dataset is CiF ("Cracks in the Foundation", arXiv 2605.18413): 1024 px
+tiles of concrete bridge surfaces with polygon labels for Algae, Crack,
+Net-Crack, Crack with Precipitation, Rust and Spalling. In the pipeline's types
+these become biological_decay, crack (three classes), corrosion and other. CiF
+has no material or condition labels, so the study compares defects only.
+
+**1. Datasets** (each: `images/`, `labels.json`, `classes.yaml`, `preview/` with label outlines to check):
+
+```bash
+pip install -e ".[bench]"
+# CiF: 600 test tiles, classes as balanced as possible, at most 2 tiles per photo
+sbatch scripts/euler/fetch_cif.sbatch            # -> data/benchmarks/cif
+
+# synthetic renders: COCO labels, cut into 1024 px tiles like CiF
+material-vlm-bench prepare --labels renders/labels.json --images renders/ \
+    --out data/benchmarks/synth --tile 1024 --class-map renders/classes.yaml
+material-vlm-bench stats data/benchmarks/cif data/benchmarks/synth
+```
+
+- **Scenes.** Views of one scene go into one group: a `group` field per image,
+  the directory (`scene_03/view_007.png`), or `--group-regex`.
+- **Classes.** `classes.yaml` maps your class names to crack, corrosion,
+  biological_decay, other or ignore.
+- **Tiling.** `--tile` keeps a label in a tile if at least 500 px and 5% of it
+  lie inside, as CiF does. Tiles without labels are dropped, as in CiF
+  (`--empty-fraction` to keep some).
+- **Without tiling**, the renders keep their full size; then the image size
+  differs from CiF, which is a confounder of its own.
+
+**2. Ladder** on both datasets, one job per model:
+
+```bash
+bash scripts/euler/ladder.sh qwen3-vl-8b cif=data/benchmarks/cif synth=data/benchmarks/synth
+STEPS="a0_base a1_prompt a2_zoom" bash scripts/euler/ladder.sh ...   # without SAM 3
+```
+
+- Finished runs are skipped, so a job that ran out of time can be resubmitted.
+- A failing step (e.g. no access to SAM 3) does not stop the others.
+
+**3. Results** in `outputs/ladder/<model>/`:
+
+- `<dataset>/eval/` holds the scores per step (`material-vlm-eval`).
+- `stats.txt` compares the datasets: class shares, defect sizes, scenes.
+- `agreement.md` is the agreement report
+  (`material-vlm-bench agreement <eval a> <eval b> --names cif synth --out ...`).
+
+For each metric (instance F1, precision, recall, F1 ignoring the type, macro
+F1, presence F1, pixel F1 with tolerance, recall per type) the report gives:
+
+- the value per step on both datasets, with intervals;
+- the change of every step, paired on the same images, with an interval;
+- a verdict per change:
+  - **agree**: both significant in the same direction;
+  - **contradict**: significant in opposite directions;
+  - **inconclusive**: otherwise.
+- Spearman and Kendall correlation of the step values, the Pearson correlation
+  of the changes, and the offset between the datasets (mean and spread);
+- whether the same defect types are easy and hard on both datasets.
+
+The synthetic benchmark transfers if changes agree and none contradict.
+Running the ladder with two or three models adds evidence: the models should
+rank the same way on both datasets.
+
+Intervals shrink with the number of *groups* (scenes, photos), not images, so
+many scenes with a few views each beat a few scenes with many views.
 
 ## Output
 

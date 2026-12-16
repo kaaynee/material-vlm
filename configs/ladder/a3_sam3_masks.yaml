@@ -1,0 +1,13 @@
+# Step 3: + SAM 3 defect masks for the VLM's boxes (needs access to facebook/sam3).
+prompt_file: prompts/enhanced.txt
+max_image_side: 1792
+segment: true
+zoom_tiles: 2
+zoom_overlap: 0.15
+defect_segmenter: sam3
+sam3_threshold: 0.4
+sam3_discover: false
+verify: false
+defect_agent: false
+track: false
+report: false

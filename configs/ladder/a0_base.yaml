@@ -1,0 +1,14 @@
+# Design-A ladder, step 0: the plain pipeline. Every step adds one stage to the
+# previous one, so the change from step to step is the effect of that stage.
+# Used by scripts/euler/ladder.sbatch, after configs/default.yaml and a model config.
+# The image size is the same in all steps, so it does not confound them.
+prompt_file: prompts/default.txt
+max_image_side: 1792
+segment: true
+zoom_tiles: 0
+defect_segmenter: none
+sam3_discover: false
+verify: false
+defect_agent: false
+track: false
+report: false

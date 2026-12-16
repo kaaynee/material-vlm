@@ -1,0 +1,11 @@
+# Step 1: + the enhanced prompt (defect definitions, look-alikes to ignore).
+prompt_file: prompts/enhanced.txt
+max_image_side: 1792
+segment: true
+zoom_tiles: 0
+defect_segmenter: none
+sam3_discover: false
+verify: false
+defect_agent: false
+track: false
+report: false

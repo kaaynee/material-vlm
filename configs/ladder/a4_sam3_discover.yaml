@@ -1,0 +1,13 @@
+# Step 4: + SAM 3 discovery (defects SAM 3 finds that the VLM missed become candidates).
+prompt_file: prompts/enhanced.txt
+max_image_side: 1792
+segment: true
+zoom_tiles: 2
+zoom_overlap: 0.15
+defect_segmenter: sam3
+sam3_threshold: 0.4
+sam3_discover: true
+verify: false
+defect_agent: false
+track: false
+report: false
